@@ -1,11 +1,15 @@
 // A fast drop-in for makefun-diff 1.0.0.
 //
 // run({ old, new }) returns the makefun-diff/1 patch of the two texts as one
-// string. Lines are split only on "\n". The patch is built from the common
-// prefix, then the common suffix, then a Myers greedy search over what is
-// left in the middle. In the greedy search a deletion wins a tie against an
-// insertion, no diagonal is pruned, equal runs are followed to their end,
-// and the first path that reaches both ends wins. The patch format is:
+// string. A text is cut into lines after every "\n" and nowhere else; a last
+// line without a newline is still a line, and two lines match only when
+// their code units agree, newline included. The patch is built from the
+// longest common prefix, then the longest common suffix of what is left,
+// then a Myers greedy search over the middle. In that search a deletion
+// wins a tie against an insertion, no diagonal is pruned, a step past the
+// end of either text is no candidate at all, equal runs are followed to
+// their end, and the first path that reaches both ends wins. The patch
+// format is:
 //
 //   makefun-diff/1 old=N new=M hunks=H deleted=D inserted=I
 //   @ os ol ns nl
@@ -13,16 +17,18 @@
 //   - deleted line
 //   + inserted line
 //
-// A hunk carries up to 3 context lines on each side, deletions come before
-// insertions at each change site, and change runs at most 6 kept lines apart
-// share one hunk. A line whose text has no trailing newline is written with
-// one anyway and is followed by a "%" line. Two identical texts give the
-// header line alone.
+// Each change run lists its deletions before its insertions. A hunk shows
+// up to 3 kept lines before and after each run, and two runs with at most
+// 6 kept lines between them share one hunk, every kept line between them
+// shown. A line whose text has no trailing newline is written with one
+// anyway and is followed by a "%" line. Two identical texts give the
+// header line alone. The header's start numbers are one more than the
+// lines before the hunk, even when the hunk covers no lines on that side.
 //
 // Speed comes from implementation, not from a different answer: lines are
 // interned to small integers once, the greedy search runs on typed arrays,
-// and the formatter never allocates per line. The answer is a pure function
-// of its input; nothing is kept between cases.
+// and the formatter never allocates per line. The answer is a pure
+// function of its input; nothing is kept between cases.
 
 export function run(input) {
   const oldText = input != null && input.old != null ? input.old : "";
@@ -30,9 +36,9 @@ export function run(input) {
   const oldSrc = typeof oldText === "string" ? oldText : String(oldText);
   const newSrc = typeof newText === "string" ? newText : String(newText);
 
-  // Fast path: identical texts are the header alone.
+  // Identical texts are the header alone.
   if (oldSrc === newSrc) {
-    const n = countLines(oldSrc);
+    const n = lineCount(oldSrc);
     return "makefun-diff/1 old=" + n + " new=" + n + " hunks=0 deleted=0 inserted=0\n";
   }
 
@@ -41,7 +47,7 @@ export function run(input) {
   const oldCount = oldParts.texts.length;
   const newCount = newParts.texts.length;
 
-  // Common prefix, then common suffix (never overlapping the prefix),
+  // Longest common prefix, then longest common suffix of what is left,
   // compared directly on the line strings: interning every line up front
   // costs more than it saves when most lines are just skipped this way.
   let prefix = 0;
@@ -58,11 +64,7 @@ export function run(input) {
     oldParts.ends[oldCount - 1 - suffix] === newParts.ends[newCount - 1 - suffix]
   ) suffix++;
 
-  // Intern the middle lines to small integers for the search, but only
-  // when the search needs it: a plain Map keyed by whole lines costs
-  // more than it saves when the middle spans most of the file and the
-  // edit distance is small, so try the search on the raw lines first and
-  // fall back to integer ids when the work grows past the limit.
+  // The middle search, on the lines between prefix and suffix.
   const midOldN = oldCount - suffix - prefix;
   const midNewN = newCount - suffix - prefix;
   const middle = diffMiddle(oldParts, newParts, prefix, midOldN, midNewN);
@@ -144,9 +146,10 @@ export function run(input) {
         if (kinds[i] === 0) newLines++;
       }
     }
-    const oldStart = oldLines > 0 ? oldAt + 1 : oldAt;
-    const newStart = newLines > 0 ? newAt + 1 : newAt;
-    out.push("@ " + oldStart + " " + oldLines + " " + newStart + " " + newLines + "\n");
+    // The start numbers are one more than the lines before the hunk,
+    // whatever the hunk covers: a hunk over no lines on one side still
+    // starts one past the lines before it.
+    out.push("@ " + (oldAt + 1) + " " + oldLines + " " + (newAt + 1) + " " + newLines + "\n");
     for (let i = start; i < end; i++) {
       const kind = kinds[i];
       if (kind === 2) {
@@ -167,7 +170,7 @@ export function run(input) {
 }
 
 // Count the lines of a text the way splitLines does, without building them.
-function countLines(text) {
+function lineCount(text) {
   if (text === "") return 0;
   return text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
 }
@@ -262,7 +265,9 @@ function internLine(seen, text, hasNewline) {
 
 // Forward greedy pass over raw lines, rows d = 0..endD. Returns
 // { trace, found, maxX, work }, or null when the work passes workLimit.
-// maxX is the furthest old-line index reached in the last row written.
+// A trace row holds, for each diagonal, the old-line count the furthest
+// path on it has consumed, or -1 where no path on that diagonal exists.
+// maxX is the furthest old-line count reached in any row written.
 // resume is the probe's result (or null): its trace already holds rows
 // 0..PROBE_D, so the pass continues from the next row instead of
 // redoing them.
@@ -293,19 +298,22 @@ function forwardStr(ot, oe, nt, ne, n, m, endD, workLimit, resume) {
   for (let d = startD; d <= maxD && found < 0; d++) {
     const prev = trace[d - 1];
     const cur = new Int32Array(2 * d + 1);
+    cur.fill(-1);
     for (let k = -d; k <= d; k += 2) {
       if (++work > workLimit) return null;
-      let nextX;
-      if (k === -d) {
-        nextX = prev[k + 1 + (d - 1)];
-      } else if (k === d) {
-        nextX = prev[k - 1 + (d - 1)] + 1;
-      } else if (prev[k + 1 + (d - 1)] > prev[k - 1 + (d - 1)] + 1) {
-        nextX = prev[k + 1 + (d - 1)];
-      } else {
-        // Deletion wins the tie: its x equals the insertion's x here.
-        nextX = prev[k - 1 + (d - 1)] + 1;
-      }
+      const downX = k > -d ? prev[k - 1 + (d - 1)] : -1;
+      const rightX = k < d ? prev[k + 1 + (d - 1)] : -1;
+      // The candidates, inlined here so the hot loop makes no call per
+      // cell: a deletion is a candidate only when its line exists
+      // (downX < n); an insertion only when its line exists (the new
+      // line it takes is at index rightX - k, so rightX - k <= m). Of
+      // the candidates, the one further into the old text wins, and a
+      // deletion wins a tie.
+      const canDel = downX >= 0 && downX < n;
+      const canIns = rightX >= 0 && rightX - k <= m;
+      if (!canDel && !canIns) continue;
+      const nextX0 = canDel && (!canIns || downX + 1 >= rightX) ? downX + 1 : rightX;
+      let nextX = nextX0;
       let nextY = nextX - k;
       while (nextX < n && nextY < m && ot[nextX] === nt[nextY] && oe[nextX] === ne[nextY]) {
         nextX++;
@@ -342,18 +350,19 @@ function forwardIds(a, b) {
   for (let d = 1; d <= maxD && found < 0; d++) {
     const prev = trace[d - 1];
     const cur = new Int32Array(2 * d + 1);
+    cur.fill(-1);
     for (let k = -d; k <= d; k += 2) {
-      let nextX;
-      if (k === -d) {
-        nextX = prev[k + 1 + (d - 1)];
-      } else if (k === d) {
-        nextX = prev[k - 1 + (d - 1)] + 1;
-      } else if (prev[k + 1 + (d - 1)] > prev[k - 1 + (d - 1)] + 1) {
-        nextX = prev[k + 1 + (d - 1)];
-      } else {
-        // Deletion wins the tie: its x equals the insertion's x here.
-        nextX = prev[k - 1 + (d - 1)] + 1;
-      }
+      const downX = k > -d ? prev[k - 1 + (d - 1)] : -1;
+      const rightX = k < d ? prev[k + 1 + (d - 1)] : -1;
+      // Same candidate rule as the string search, inlined here too:
+      // a deletion needs its line to exist, an insertion needs its
+      // line to exist, the further into the old text wins, a deletion
+      // wins a tie.
+      const canDel = downX >= 0 && downX < n;
+      const canIns = rightX >= 0 && rightX - k <= m;
+      if (!canDel && !canIns) continue;
+      const nextX0 = canDel && (!canIns || downX + 1 >= rightX) ? downX + 1 : rightX;
+      let nextX = nextX0;
       let nextY = nextX - k;
       while (nextX < n && nextY < m && a[nextX] === b[nextY]) {
         nextX++;
@@ -371,7 +380,11 @@ function forwardIds(a, b) {
 }
 
 // Walk a finished trace back from (n, m), collecting the ops in reverse
-// as a flat list of kind/index pairs.
+// as a flat list of kind/index pairs. The choice at each step repeats
+// the forward pass's own rule, so the walk retraces the path the search
+// took: a deletion when the deletion candidate reaches at least as far
+// into the old text as the insertion candidate, an insertion otherwise,
+// with a step past either text's end never a candidate.
 function backtrack(trace, total, n, m) {
   const rev = [];
   let x = n;
@@ -384,10 +397,14 @@ function backtrack(trace, total, n, m) {
       prevK = k + 1;
     } else if (k === d) {
       prevK = k - 1;
-    } else if (prev[k + 1 + (d - 1)] > prev[k - 1 + (d - 1)] + 1) {
-      prevK = k + 1;
     } else {
-      prevK = k - 1;
+      const downX = prev[k - 1 + (d - 1)];
+      const rightX = prev[k + 1 + (d - 1)];
+      const canDel = downX >= 0 && downX < n;
+      const canIns = rightX >= 0 && rightX - k <= m;
+      const byDel = canDel ? downX + 1 : -2;
+      const byIns = canIns ? rightX : -2;
+      prevK = byDel >= byIns ? k - 1 : k + 1;
     }
     const prevX = prev[prevK + (d - 1)];
     const prevY = prevX - prevK;
@@ -412,39 +429,43 @@ function backtrack(trace, total, n, m) {
   return rev;
 }
 
-// Group the op list into hunks with up to 3 context lines each side.
-// Change runs at most 6 kept lines apart share one hunk. Returns
-// [start, end) index pairs into the op list.
+// Group the op list into hunks. First collect the maximal runs of
+// changed ops; runs with at most 6 kept ops between them share one
+// hunk, and each hunk shows up to 3 kept ops before its first run and
+// up to 3 after its last run. Returns [start, end) index pairs into
+// the op list.
 function groupHunks(kinds) {
-  const hunks = [];
   const total = kinds.length;
-  let hunkStart = -1;
-  let lastChange = -1;
-  for (let i = 0; i <= total; i++) {
-    const isChange = i < total && kinds[i] !== 0;
-    if (isChange) {
-      if (hunkStart === -1) {
-        hunkStart = i;
-        let back = 0;
-        while (hunkStart > 0 && back < 3 && kinds[hunkStart - 1] === 0) {
-          hunkStart--;
-          back++;
-        }
-      }
-      lastChange = i;
-    } else if (hunkStart !== -1) {
-      if (i - lastChange - 1 > 6 || i === total) {
-        let end = lastChange + 1;
-        let fwd = 0;
-        while (end < total && fwd < 3 && kinds[end] === 0) {
-          end++;
-          fwd++;
-        }
-        hunks.push([hunkStart, end]);
-        hunkStart = -1;
-        i = end - 1;
-      }
+  const runs = [];
+  for (let i = 0; i < total;) {
+    if (kinds[i] === 0) {
+      i++;
+      continue;
     }
+    let j = i;
+    while (j < total && kinds[j] !== 0) j++;
+    runs.push([i, j]);
+    i = j;
+  }
+  const hunks = [];
+  let g = 0;
+  while (g < runs.length) {
+    let h = g;
+    while (h + 1 < runs.length && runs[h + 1][0] - runs[h][1] <= 6) h++;
+    let start = runs[g][0];
+    let back = 0;
+    while (start > 0 && back < 3 && kinds[start - 1] === 0) {
+      start--;
+      back++;
+    }
+    let end = runs[h][1];
+    let fwd = 0;
+    while (end < total && fwd < 3 && kinds[end] === 0) {
+      end++;
+      fwd++;
+    }
+    hunks.push([start, end]);
+    g = h + 1;
   }
   return hunks;
 }
